@@ -2866,28 +2866,110 @@ ALTER TABLE `users`
 - يجري حالياً إعادة تشغيل تحليل Dart واختبارات Flutter وبناء Android على commit المصحح. لا يُعلن نجاح APK قبل اكتمال مهمة البناء.
 
 
-## 2026-11-23 — Hotfix isolated: Sanctum session, profile loading, search diagnostics
+## 2026-11-23 — إصلاح فقدان جلسة المصادقة وظهور الملف فارغاً وتنبيه ListTile
 
-User supplied device logs showing repeated HTTP 401 responses from `/api/user-by-token`, chat endpoints, `/member/full-my-profile`, the profile section endpoints, and `/member/partner-expectation`. The supplied log does not contain the actual HTTP 400 response for `/member/member-listing`, so the exact 400 cause is not asserted.
+### الدليل والسبب الجذري
+- السجل المرسل من جهاز المستخدم أظهر صراحةً: `[SearchMembers] HTTP 401; authorizationHeaderSent=false`. لم يكن هذا الطلب HTTP 400؛ الخادم أعاد `Unauthenticated.` لأن Flutter أرسل طلب البحث من دون ترويسة Bearer.
+- السبب المباشر في المصدر على `main`: `ApiService._parseErrorMessage()` كان يستدعي `clearToken()` عند أي HTTP 401 من أي endpoint. و`clearToken()` يحذف `user_token` من Flutter Secure Storage، لذلك خطأ 401 صادر من طلب خلفي/ثانوي كان يمسح الجلسة قبل الطلب التالي؛ بعد ذلك تُبنى بقية الطلبات بلا Authorization وتظهر سلسلة 401.
+- سبب إضافي مستقل عند إعادة التشغيل: Laravel `AuthController@getUserByToken()` يعيد بيانات المستخدم ككائن top-level يحوي `id`، في حين كان Flutter `validateCurrentSession()` يشترط فقط `result=true,data={...}`. هذا التعارض كان يرفض الاستجابة الصحيحة ويعامل الجلسة المحفوظة كأنها غير صالحة.
+- السجل أكد كذلك تحذير Flutter من `ListTile` داخل `DecoratedBox` ذي خلفية؛ المصدر هو بطاقة `ExpansionTile` في شاشة ملف العضو. كان الـink splash يرسم على Material أقدم خلف زخرفة البطاقة.
+- كانت `MemberModel.fromJson` تطبع معرفات أعضاء واسم الباقة والديانة الخام في debug log. أزيل هذا السطر حفاظاً على الخصوصية. كما أزيل import غير المستخدم الذي نتج عن حذف التسجيل.
 
-Confirmed code-contract defects:
-- Laravel `AuthController@getUserByToken()` returns `authData()` as a top-level user object containing `id`; Flutter `validateCurrentSession()` previously accepted only `{result:true,data:{...}}`. The validator now accepts both the actual top-level Laravel shape and the wrapped legacy shape.
-- Generic `_parseErrorMessage()` previously called `clearToken()` on every 401. Removed this side-effect so unrelated/background API failures cannot race and erase the persisted token. Only authoritative 401 from `/user-by-token` clears the session.
-- `getFullProfile()` previously called twelve section endpoints after any unsuccessful consolidated request, including 401. It now raises `ApiUnauthorizedException` on 401/403, returns without fallback for other errors, and only uses section fallback for 404/405 legacy hosting.
-- `getPartnerExpectations()` now raises the same explicit unauthorized exception for 401/403 rather than quietly returning null.
-- Edit Profile and Partner Expectations now show retry/error states when authenticated data cannot be loaded and block saving from empty/default forms.
-- Search screen now displays the API validation message rather than hiding it behind a generic network error. Search diagnostics log HTTP status, whether Authorization was sent, server message, and validation field names only; no bearer token or search field values are logged.
-- Sign-in logs no longer print the access token response. Successful sign-in emits only whether the token was returned and securely persisted. Successful login remains persisted across app restarts by default.
-- Added Flutter tests for actual Laravel `user-by-token` response shape, backward-compatible wrapper, safeguards against auth-triggered empty-profile fallback, no global token deletion from generic error parsing, and Flutter/Laravel search filter key agreement.
+### الإصلاحات في الملفات الأصلية على main
+- `فلاتر/lib/services/api_service.dart`: أزيل مسح التوكن من محلل الأخطاء العام؛ أصبح الإبطال فقط عند 401 الصريح من `/user-by-token`، مع مقارنة التوكن المتوقع بالتوكن الحالي حتى لا تمسح استجابة تحقق متأخرة جلسة تسجيل دخول أحدث. أضيف دعم الصيغة الفعلية top-level والصيغتين المتوافقتين wrapped في `isValidUserByTokenPayload`. أضيف سبب واضح لكل مسح مقصود، وتشخيص لا يكشف التوكن. أوقف تحميل 12 قسماً بعد رفض المصادقة في `getFullProfile`، وجعل أخطاء 401/403 صريحة في الملف وتوقعات الشريك. أضيف تشخيص HTTP آمن للبحث لا يطبع قيم الفلاتر أو بيانات العضو.
+- `فلاتر/lib/screens/edit_profile_screen.dart`: إظهار حالة تعذر تحميل الملف وإعادة المحاولة؛ منع اعتبار الاستجابة الفارغة ملفاً صحيحاً ومنع الحفظ عند فشل التحميل.
+- `فلاتر/lib/screens/partner_expectations_screen.dart`: إظهار حالة تحميل/إعادة محاولة ومنع حفظ التوقعات الافتراضية بعد فشل جلبها.
+- `فلاتر/lib/screens/home/search_results_screen.dart`: عرض رسالة API الفعلية بدلاً من إخفائها خلف رسالة اتصال عامة.
+- `فلاتر/lib/screens/login_screen.dart`: عدم الكتابة فوق اختيار «تذكرني» بعد نجاح تسجيل الدخول؛ القيمة التي يحفظها `signin()` تبقى محترمة.
+- `فلاتر/lib/screens/home/tabs/account_tab.dart`: تمييز مسح الجلسة بعد تأكيد المستخدم تسجيل الخروج.
+- `فلاتر/lib/models/member_model.dart`: حذف سجل debug الذي كان يعرض معرف العضو والديانة واسم الباقة وإزالة الاستيراد غير المستخدم.
+- `فلاتر/lib/screens/member_profile_screen.dart`: نقل خلفية/حد بطاقة `ExpansionTile` إلى Material نفسه مع الحفاظ على الشكل والظل حتى تظهر ListTile ink/splash بشكل صحيح.
+- `فلاتر/test/auth_profile_recovery_contract_test.dart`: اختبارات لعقد استعادة الجلسة، وعدم حذف التوكن من 401 عشوائي، وحماية التوكن الجديد من رد تحقق قديم، وحراسة حفظ الملف والتوقعات، وتوافق حقول البحث، وإصلاح Material والخصوصية في debug logs.
+- `فلاتر/test/mobile_release_reliability_contract_test.dart`: تحديث عقد استعادة الجلسة ليتحقق من المسح المشروط بالتوكن المتوقع بدلاً من افتراض أن كل 401 يمسح الجلسة؛ كما صحح اختبار واجهة البحث للتحقق من فرع `SearchMembersException` الفعلي.
 
-Touched files (this repair branch only):
-- `فلاتر/lib/services/api_service.dart`
-- `فلاتر/lib/screens/login_screen.dart`
-- `فلاتر/lib/screens/edit_profile_screen.dart`
-- `فلاتر/lib/screens/partner_expectations_screen.dart`
-- `فلاتر/lib/screens/home/search_results_screen.dart`
-- `فلاتر/test/auth_profile_recovery_contract_test.dart`
+### Git والتحقق
+- جميع تغييرات المصدر في هذه الدفعة موجودة مباشرة على `main`؛ لم يُدمج فرع جانبي أو PR قديم ولم يتم نشرها على الاستضافة.
+- آخر commit مصدر مسجل عند تحديث هذه الملاحظة: `00f81000254331222eaea534bf20cd8b5ae85667` (بعد تحديث عقدَي الاختبار القديم والجديد). commits الدفعة تسلسلياً تتضمن: `7b0e5072831b00ce60bf58aee645d9bfa8f27ee8`, `d336b2594db3fff1e723cd90e819afa900470c5b`, `b5348e618815905790ffbec8aa0aac4535ef414b`, `ca3cde85512f82b6122397c282ae3ea09827ce97`, `1134caada0318f1ddb525e40dc418cf19bbd8cbd`, `4f5e159028432c29e6e82d416e6d8fbf15829f96`, `59b6cdf8e5ea79ac9a2da87c2dfeeef759df59c0`, `b66b6287136ac3f35fe2dbce8bd0fd2099d09e68`, `76980003da5e7447f5638174278ebab1e748efad`, `e362058cb7d263f9e18915f0eb7e5d618c325b55`, `f84dbbf5752a1eb867b5334584a47b79cf1c0246`, `f8b0b9eb24cb7b24c24e7c084a7945b0e34e958c`.
+- تشغيل CI على commit `59b6cdf...` و`b66b628...` كشف ملاحظة analyzer واحدة: import `foundation.dart` غير مستخدم بعد حذف debug log. أزيل الاستيراد في `f8b0b9e...`. أول تشغيل كامل بعد ذلك أكد نجاح analyzer وPHP، لكنه فشل في اختبارين تعاقديين فقط: توقع قديم `await clearToken()` في `mobile_release_reliability_contract_test.dart` وتوقع نصي غير دقيق في اختبار شاشة البحث. تم تعديل الاختبارين في `e2105fc...` و`00f8100...`؛ ينتظر تشغيل CI الأخير تأكيد نجاح مجموعة Flutter بالكامل.
+- على آخر commit `f8b0b9e...`: GitHub Actions run `45082506775` كان يجري فحص PHP وتهيئة dependencies لـFlutter؛ run `45082506748` أكمل اختبار Notification Routing بنجاح وكان بناء Android يحل dependencies. لم تكن نتائج Dart analyze أو Flutter tests أو APK/AAB مكتملة وقت كتابة هذه الملاحظة.
+- لا توجد تغييرات Laravel أو migrations أو تعديل قاعدة الإنتاج أو نشر استضافة في هذه الدفعة. التحسينات تتعلق بتطبيق Flutter وعقد استجابة API الحالي فقط؛ يتطلب اختبار قبول التوكن على الخادم الفعلي تشغيل نسخة التطبيق المبنية من هذا المصدر.
+- أرشيف ZIP لهذه الدفعة يجب أن يتضمن الملفات التشغيلية التسعة المعدّلة فقط بمساراتها الأصلية، دون `PROJECT_NOTES.md` أو `AGENTS.md`. تُضاف نتيجة CI النهائية وبصمة ZIP في متابعة هذه الملاحظة بعد التحقق الفعلي.
 
-Branch: `hotfix/auth-profile-search-2026-11-23`.
-No merge to `main`, production deploy, production database changes, Laravel production configuration changes, or website changes were performed.
-Evidence limitation: the provided Android log shows 401 but not the claimed 400 search request. The new diagnostics are needed to capture the exact server response for that request before any further search backend change.
+
+### تحديث التحقق — 2026-11-23 بعد تصحيح عقود الاختبار
+- على commit الكود `00f81000254331222eaea534bf20cd8b5ae85667` نجح: `dart analyze --fatal-infos`، جميع Flutter regression tests، فحص Laravel PHP syntax، واختبارات Notification Routing.
+- تشغيل التحقق الرئيسي: `45082854437`. تشغيل Android: `45082854396`.
+- وقت هذا التحديث: بناء Android Debug APK كان قيد التنفيذ، وRelease AAB لم يبدأ بعد. لا يعلن أي نجاح لبناء APK/AAB حتى اكتماله.
+- تم إنتاج `WESAL_AUTH_SESSION_PROFILE_SEARCH_FIXES.zip` من 10 ملفات runtime/test فقط. اختبار الأرشيف سليم، بلا ملفات مكررة أو مجلد تغليف إضافي، وتمت مطابقة Git blob SHA-1 لكل ملف مع نسخته على `main`. SHA-256 للأرشيف: `2bc967f4bb7ef5148880f4b4d1ccc40461431965d40ed70466f2fce849854824`.
+- الملفات العشرة تشمل ملف API، الشاشات الست/الملفات الخاصة بالملف/توقعاته/البحث/الدخول/تسجيل الخروج/نموذج العضو/بطاقات الأعضاء، وملفي اختبارات العقد. لا يحتوي ZIP على `PROJECT_NOTES.md` أو `AGENTS.md`.
+
+## 2026-11-23 — منع رسالة انتهاء الجلسة الكاذبة عند رفض طلب API منفرد
+
+### السبب والتوضيح
+- بعد إصلاح عدم حذف التوكن من محلل الأخطاء العام، بقي محلل 401 يعرض للمستخدم العبارة نفسها الخاصة بانتهاء الجلسة، مع أن هذا الرد قد يخص طلباً واحداً ولا يثبت أن الجلسة المخزنة انتهت.
+- هذا الالتباس يجعل المستخدم يعتقد أن التطبيق سجّل خروجه حتى عندما لم يحذف Flutter التوكن.
+- مراجعة Laravel أكدت أن /logout يحذف التوكن الحالي فقط وفق معرّف currentAccessToken، ولا يحذف كل توكنات الحساب. كما أن مدة صلاحية التوكن المصدرة حالياً 43200 دقيقة (30 يوماً) من إعداد Sanctum؛ لا يعني ذلك أن كل رفض 401 سببه انتهاء هذه المدة.
+
+### التعديل في الملفات الأصلية على main
+- فلاتر/lib/services/api_service.dart: تغيير رسالة 401 العام إلى رسالة تشرح تعذر الطلب دون إعلان انتهاء الجلسة، مع إبقاء قاعدة عدم مسح التوكن في هذا المسار. التحقق النهائي من صلاحية الجلسة يظل محصوراً في /user-by-token.
+- فلاتر/test/auth_profile_recovery_contract_test.dart: توسيع اختبار الانحدار ليثبت أن 401 العام لا يحذف التوكن ولا يعرض عبارة انتهاء الجلسة.
+- لا تغيير في Laravel أو إعداد انتهاء التوكن أو قاعدة البيانات، ولا نشر إنتاجي.
+
+### Git والتحقق
+- الفرع: main.
+- Commit تعديل الرسالة: 94985c9e579f475bcfe8f0c26edb1a13193dd353.
+- Commit اختبار الانحدار: 156121e352a205838084c2ad53a37b905552dad3.
+- يجب انتظار GitHub Actions لهذا التعديل قبل ادعاء نجاح Dart analyze أو Flutter tests أو بناء Android. لم يُجر اختبار على جهاز المستخدم أو على بيانات الإنتاج ضمن هذه الدفعة.
+
+## 2026-11-23 — توحيد إعداد Flutter Secure Storage وإصلاح اختفاء Bearer token بعد فتح المحادثات
+
+### السبب الجذري المثبت من المصدر والسجل
+- سجل الجهاز يثبت أن تسجيل الدخول أعاد HTTP 200، وأن التطبيق أكد حفظ التوكن ومعرّف المستخدم؛ كما نجحت عدة طلبات محمية بعد تسجيل الدخول. بعد ذلك ظهر أول HTTP 401 عند طلب قائمة المحادثات، ثم ظهرت 401 متتابعة، وأخيراً سجّل البحث أن Authorization لم يعد موجوداً.
+- مسار فتح تبويب المحادثات كان يقرأ SQLite cache أولاً عبر ChatLocalStore.getThreads() قبل تنفيذ طلب chat-list. هذا المسار يستدعي مفتاح تشفير الذاكرة المحلية من FlutterSecureStorage.
+- قفل pubspec.lock يثبت أن الاعتمادية الحالية هي flutter_secure_storage 9.2.4. في الكود السابق كانت ApiService وProfileCacheService تستخدمان FlutterSecureStorage() الافتراضي، بينما ChatLocalStore يستخدم AndroidOptions(encryptedSharedPreferences: true) من دون عزل إعداد التخزين.
+- توثيق الإصدار 9.2.4 يحذر صراحة من أخطاء mixed usage عند خلط encryptedSharedPreferences مع الإعداد الافتراضي، ويوصي بتحديد الإعداد في منشئ التخزين. هذه المطابقة بين تحذير المكتبة وتوقيت أول 401 بعد قراءة chat cache تفسر تسلسل فقدان قراءة التوكن؛ وليست مشكلة فلاتر بحث أو حظر حساب.
+- Laravel auth:sanctum وapi_member يرجعان Unauthenticated عندما لا يوجد مستخدم مصادق، بينما الحظر يرجع 403؛ فحص المسارات والـmiddleware لا يظهر حذفاً للتوكن بعد signin أو من طلب تحديث FCM. لذلك عولج تضارب التخزين في Flutter بدلاً من تغيير Laravel أو مدد انتهاء الجلسات.
+- خطأ الإنتاج المنفصل Session store not set on request ظهر أثناء عرض صفحة 404 في واجهة Blade، ولا يحتوي السجل على عنوان الطلب الذي أدى إلى 404؛ لذلك لم يُربط بسبب المصادقة ولم تُجر تغييرات على الموقع.
+
+### الإصلاح في الملفات الأصلية على main
+- فلاتر/lib/services/wesal_secure_storage.dart: إضافة خدمة مركزية وحيدة بإعداد Android encryptedSharedPreferences=true وiOS first_unlock_this_device. تنفذ ترحيلاً لمرة واحدة لمفاتيح user_token وبيانات الملف وFCM ومسودة التسجيل وpending logout من الإعداد الافتراضي القديم، وتتحقق من كل قيمة بعد نسخها. تُحذف مفاتيح Android القديمة فقط بعد نجاح النسخ والتحقق؛ مفاتيح Keychain القديمة لا تحذف بإعداد وصول مختلف.
+- فلاتر/lib/services/api_service.dart: توحيد قراءة وكتابة وحذف user_token ومسودة التسجيل وسجل تسجيل الخروج المعلّق عبر الخدمة المركزية.
+- فلاتر/lib/services/profile_cache_service.dart: توحيد مخزن الملف والهوية وذاكرة FCM مع الإعداد المركزي.
+- فلاتر/lib/services/chat_local_store.dart: استخدام الخدمة نفسها بدلاً من إنشاء instance مستقل بإعداد Android مختلف. بقي اسم مفتاح AES كما هو، ولم تحذف قاعدة SQLite أو صفوفها.
+- فلاتر/lib/main.dart: انتظار ترحيل التخزين قبل تشغيل أي خدمة مصادقة أو قراءة cache.
+- فلاتر/test/auth_profile_recovery_contract_test.dart: إضافة اختبارات عقدية توثق وحدة الإعدادات، مفاتيح الترحيل، والتحقق من بدء التهيئة قبل runApp.
+
+### Git والتحقق وحدود التنفيذ
+- جميع التعديلات على main فقط. لا تغيير على Laravel أو schema أو قاعدة الإنتاج أو الموقع، ولا نشر إنتاجي.
+- Commit إنشاء الخدمة المركزية: 0a059c6fca97c740ead1ed34f29435fdd2938f77.
+- Commit توحيد ApiService: 566c323fc0ce35c6647a3f3cc4c4c049dc4d0fbd.
+- Commit توحيد ProfileCacheService: 59b0f4ab3a2921787fad80711a20042bb195dd13.
+- Commit توحيد ChatLocalStore: 256a305bcbdcc70d8441d8d4a24603c9c5d28d86.
+- Commit تهيئة التخزين قبل runApp: 294b1f7f7979fd94cbc0df13f499115662246b2f.
+- Commit اختبار الانحدار: af7518d5f581a8196fa95976d0a35062da72b08e.
+- يجب اعتماد نتيجة GitHub Actions النهائية قبل إعلان نجاح التحليل أو الاختبارات أو بناء APK. لم يتم تشغيل التطبيق على جهاز TECNO ضمن هذه الجلسة؛ الاختبار الميداني بعد تثبيت APK مطلوب لتأكيد زوال 401 على الجهاز.
+
+### متابعة CI — تحديث اختبارات التخزين والحزمة الشاملة
+- تشغيل CI الأول بعد إضافة الاختبارات الجديدة (`45085842474` على commit `af7518d5f581a8196fa95976d0a35062da72b08e`) نجح فيه Dart analyze وPHP syntax، لكنه كشف اختبارين قديمين داخل `mobile_release_reliability_contract_test.dart` كانا يشترطان الوصول المباشر إلى FlutterSecureStorage من الملفات المستهلكة. بعد توحيد التخزين أصبحت هذه الملفات تستخدم WesalSecureStorage؛ لذلك حُدّثت التأكيدات لتفحص الخدمة المشتركة وإعدادها بدلاً من بنية التنفيذ القديمة.
+- Commit تحديث الاختبارين: `a7b6d67c5bc22aaa8dd8ab4340e4e29049b5d836`. لم يتغير السلوك التشغيلي في هذا التصحيح؛ التعديل مواءمة لاختبارات العقود مع التصميم المركزي.
+- Commit workflow لتحديد قاعدة ZIP الكاملة لهذه الدفعة: `c5693a431e1af9e8a71d38f49c015215420533e9`. يختار commit البداية `832cadd49658f8de06459d3ee832db3d7d1622c5` عند استخدام وسم `[package-wesal-secure-storage]` حتى لا تسقط ملفات الإصلاح السابقة من الأرشيف.
+- لا تُعد اختبارات Flutter أو بناء APK ناجحة حتى ينتهي تشغيل CI على النسخة المحدّثة. لا نشر إنتاجي ولا تعديل قاعدة بيانات.
+
+### تحصين ترحيل التخزين — الحفاظ على أحدث توكن بعد إعادة المحاولة
+- أضيفت حماية داخل WesalSecureStorage.initialize(): قبل نسخ أي قيمة قديمة من إعداد default، يقرأ الترحيل القيمة الموجودة بالفعل في إعداد التخزين الموحد. إذا كانت موجودة، لا يستبدلها بالقيمة القديمة؛ هذا يمنع استعادة توكن سابق فوق توكن أحدث نتج عن تسجيل دخول جديد بعد محاولة ترحيل مؤجلة.
+- أضيف اختبار عقدي يثبت أن قيمة التخزين الموحد الموجودة مسبقاً لها الأولوية على القيمة القديمة.
+- Commit الحماية: `6690e2b6d6b461a9b1f0b97780317876f88bb864`. Commit اختبار الانحدار: `6eecc54d7de21e89f7378caf10bc116d9ee00572`.
+- يجب انتظار CI لهذه الدفعة قبل إعلان نجاح الاختبارات أو البناء. لا تغييرات في Laravel أو قاعدة البيانات أو النشر.
+
+### اعتماد ترحيل flutter_secure_storage الأصلي في 9.2.4 بدلاً من تبديل إعدادين يدوياً
+- بعد مراجعة مصدر Android للإصدار المثبت 9.2.4، تبين أن أول تهيئة باستخدام encryptedSharedPreferences تنفذ checkAndMigrateToEncrypted() داخل المكتبة، فتنسخ مفاتيح تخزين SharedPreferences القديمة إلى EncryptedSharedPreferences ثم تزيل مفاتيح المصدر.
+- لتجنب تنفيذ قراءات/كتابات متناوبة بإعدادين على MethodChannel نفسه، أزيلت آلية legacy FlutterSecureStorage الثانية والنسخ اليدوي. أصبحت WesalSecureStorage تستخدم instance واحدة فقط بإعداد ESP=true، وتستدعي readAll() مرة واحدة قبل تشغيل الخدمات؛ هذه هي آلية الترحيل الموثقة في المصدر المثبت.
+- بقيت الخدمات الثلاث (ApiService/ProfileCacheService/ChatLocalStore) تستخدم نفس instance؛ مفتاح AES واسم قاعدة SQLite لم يتغيرا. لم يتم مسح بيانات المحادثات أو مفاتيح التخزين يدوياً.
+- استُبدلت تأكيدات الاختبار لتتحقق من مسار الترحيل الأصلي readAll()، وعدم إنشاء instance قديم ثانٍ، وثبات اسم مفتاح تشفير المحادثات.
+- Commit اعتماد الترحيل الأصلي: `119937daa3e8e318d16c7278c3e29f773d0052a7`. Commit اختبار الترحيل: `caccc2eeceda7f06bb8282aef7cb52fe1efdbba8`؛ Commit ضبط اختبار عدّ instance: `eaf24bcd05be93705155b2d395fcbd5adfe7191b`.
+- هذا الإدخال يحدّث طريقة التنفيذ الموصوفة في الإدخال السابق: لا تستخدم النسخة النهائية أي `_legacyDefaultStorage` أو نسخ مفاتيح يدوية. يجب انتظار CI على هذه النسخة قبل إعلان اكتمال التحقق.
+
+### التحقق من وجود التوكن قبل اعتماد علامة اكتمال الترحيل
+- قبل كتابة علامة `wesal_secure_storage_unified_v1`، تقرأ الخدمة قائمة المفاتيح بعد ترحيل المكتبة. إذا كان `user_id` موجوداً ولكن `user_token` غير موجود/فارغ، تفشل خطوة الاعتماد وتترك العلامة دون كتابة حتى تعاد المحاولة في تشغيل لاحق. هذا يمنع اعتبار ترحيل جلسة العضو ناجحاً عندما لم يظهر توكنها في المخزن الهدف.
+- أضيف اختبار عقدي لهذه الحراسة. Commit إضافة التحقق: `61c3c32d2d0a97e5203ac6879b0763e7e11856ad`. Commit اختبار الحراسة: `184999d55c313bb254e17ad7553285a465978fcf`.
+- لا يتم توليد توكن بديل، أو نسخ بيانات حساب، أو حذف أي بيانات عند فشل هذا التحقق. إذا كان التطبيق القديم قد حذف التوكن فعلياً قبل التحديث، فلا يمكن للتطبيق استعادته من دون تسجيل دخول جديد.
